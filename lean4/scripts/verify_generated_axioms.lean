@@ -1,0 +1,4 @@
+import ExactSDPCert.Generated.LovaszC5
+import ExactSDPCert.Generated.BinaryCode_18_6
+#print axioms ExactSDPCert.Generated.lovasz_theta_C5_upper_bound_sound
+#print axioms ExactSDPCert.Generated.binary_code_A_18_6_upper_bound_sound

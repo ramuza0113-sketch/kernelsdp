@@ -1,0 +1,30 @@
+* ExactSDP SDPA-sparse problem: lovasz_theta_C5
+*!EXACTSDP_META {"name":"lovasz_theta_C5","obj_scale":["5","1"],"obj_offset":["0","1"],"var_names":["x_0","x_1"],"nonneg_vars":[0,1],"num_ub_vars":2,"cut_tags":["dom_x1_x0"],"block_tags":["B_C5"]}
+2
+2
+6 -5
+1 0
+0 1 1 1 -1
+1 1 1 2 1
+1 1 2 2 1
+1 1 1 3 1
+1 1 3 3 1
+1 1 1 4 1
+2 1 2 4 1
+1 1 4 4 1
+1 1 1 5 1
+2 1 2 5 1
+2 1 3 5 1
+1 1 5 5 1
+1 1 1 6 1
+2 1 3 6 1
+2 1 4 6 1
+1 1 6 6 1
+1 2 1 1 1
+2 2 2 2 1
+0 2 3 3 -1
+1 2 3 3 -1
+0 2 4 4 -1
+2 2 4 4 -1
+1 2 5 5 1
+2 2 5 5 -1

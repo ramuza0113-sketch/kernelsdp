@@ -1,0 +1,585 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=24mm]{geometry}
+\usepackage{amsmath,amssymb,amsthm,mathtools}
+\usepackage{booktabs,array,longtable}
+\usepackage{microtype}
+\usepackage[hidelinks]{hyperref}
+
+\sloppy
+\emergencystretch=2em
+
+\newtheorem{theorem}{Theorem}[section]
+\newtheorem{proposition}[theorem]{Proposition}
+\newtheorem{lemma}[theorem]{Lemma}
+\newtheorem{corollary}[theorem]{Corollary}
+\theoremstyle{definition}
+\newtheorem{definition}[theorem]{Definition}
+\newtheorem{remark}[theorem]{Remark}
+
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\Q}{\mathbb{Q}}
+\newcommand{\Z}{\mathbb{Z}}
+\newcommand{\N}{\mathbb{N}}
+\newcommand{\F}{\mathbb{F}}
+\newcommand{\Sym}{\mathbb{S}}
+\DeclareMathOperator{\tr}{tr}
+\DeclareMathOperator{\wt}{wt}
+\DeclareMathOperator{\diag}{diag}
+\DeclareMathOperator{\lcm}{lcm}
+\DeclareMathOperator{\rk}{rank}
+\newcommand{\bm}[1]{\boldsymbol{#1}}
+
+% BEGIN_AUTO_MACROS
+\newcommand{\AndwTotalRecords}{4}
+\newcommand{\AndwPrimRecords}{4}
+\newcommand{\AndwLeanCount}{4}
+% END_AUTO_MACROS
+
+\title{\textbf{KernelSDP: Multi-Precision Semidefinite Programming, Denominator-Bounded Rational Dual Certificates, and Pure-Kernel Formal Proofs with Applications to Constant-Weight Codes}}
+
+\author{Katsutoshi Hashimoto\\
+\small Independent Researcher, Kyoto, Japan\\
+\small E-mail: \texttt{ramuza0113@gmail.com} \quad ORCID: \texttt{0009-0009-8292-5085}}
+
+\date{December 7, 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Semidefinite programming (SDP) relaxations yield many of the strongest known upper bounds in coding theory, extremal combinatorics, and discrete geometry. Turning floating-point interior-point iterates into mathematically rigorous proofs requires overcoming two numerical and symbolic bottlenecks: severe polynomial or matrix-pencil ill-conditioning in solver coordinates, and exponential denominator growth during exact rational matrix factorization. We present \texttt{KernelSDP}, an open-source software framework written in Python, CUDA, and \texttt{Lean~4} that unifies four stages in a single end-to-end pipeline: (i) an exact rational block-diagonal conic intermediate representation with lossless SDPA-sparse (\texttt{.dat-s}) input/output, power-of-two equilibration, and sample-clustered Chebyshev--Fekete basis orthogonalization; (ii) hybrid interior-point solution combining sparse conic interior-point solves with GPU-accelerated 106-bit double-double and 212-bit quad-double CUDA linear algebra kernels (with automatic fixed-point CPU fallback); (iii) zero-floating-point rational certification via fraction-free Bareiss symmetric pivoted $LDL^\top$ factorization, dyadic-core plus scaled diagonally dominant sum-of-squares (SDD-SOS) rounding, and directed acyclic two-variable dominance defect absorption, checked independently by a Python standard-library verifier using zero floating-point operations; and (iv) an automated \texttt{Lean~4} theorem emitter built on a zero-dependency soundness library (\texttt{ExactSDPCert}) verified solely by pure-kernel definitional reduction (\texttt{rfl}) with zero \texttt{sorry} declarations and zero \texttt{native\_decide} evaluations. Concerning the trust boundary, universal conic weak duality, weighted integer sum-of-squares positivity, and the emitted $n_{\mathrm{var}}$-variable integer dual-defect bounds (together with up to $k_{\max}$ integer SOS blocks per instance) are verified inside the \texttt{Lean~4} kernel, whereas GPU/CPU interior-point solves supply numerical candidates and the standalone Python standard-library verifier checks 100\% of all PSD blocks and exact rational matrix-pencil aggregations. As an application to a new domain, we strengthen Polak's quadruple-codeword hierarchies for binary constant-weight codes $A(n,d,w)$ by introducing multi-block constant-weight fiber inequalities and subcode double-counting cuts ($B_4^+(n,d,w)$ and $A_4^+(n,d,w)$), obtaining \AndwTotalRecords{} certified upper-bound improvements (\AndwPrimRecords{} primitive) over Brouwer's live table and closed Johnson bounds.
+\end{abstract}
+
+\noindent\textbf{Keywords:} Semidefinite programming, exact rational certificates, multi-precision GPU linear algebra, formal verification, Lean 4, constant-weight codes, Delsarte--Schrijver hierarchies.
+
+\noindent\textbf{Mathematics Subject Classification (2020):} 90C22, 94B65, 68V15, 65G50, 05E10.
+
+\section{Introduction}
+\label{sec:intro}
+
+Starting with Delsarte's linear programming bound~\cite{Delsarte1973}, Lov\'asz's theta function~\cite{Lovasz1979}, Schrijver's Terwilliger-algebra hierarchy~\cite{Schrijver2005}, and Bachoc and Vallentin's three-point spherical bound~\cite{BachocVallentin2008}, semidefinite programming (SDP) relaxations have established many of the sharpest known upper bounds for packing and coding problems. Higher-order hierarchies---such as the quadruple-codeword bounds of Gijswijt, Mittelmann, and Schrijver~\cite{GMS2012} for unrestricted binary codes $A(n,d)$ and of Polak~\cite{Polak2019} for constant-weight binary codes $A(n,d,w)$---frequently improve substantially over three-point bounds, including exact determinations such as $A(22,8,10)=616$ and $A(22,8,11)=672$~\cite{Polak2019}.
+
+Despite this theoretical strength, a persistent gap separates floating-point SDP solvers from rigorous mathematical proof. Standard IEEE~754 double-precision (\texttt{float64}) interior-point solvers such as MOSEK, CSDP, and Clarabel~\cite{GoulartChen2024} return approximate primal-dual iterates subject to nonzero duality and feasibility residuals. In high-degree polynomial SDPs or large symmetry-reduced hierarchies, two distinct obstructions arise:
+\begin{enumerate}
+\item \emph{Basis ill-conditioning and floating-point cancellation.} Expanding orthogonal or Gegenbauer polynomials of degree $2d$ in the standard monomial basis introduces alternating binomial coefficients of magnitude $\sim 3^{2d}\binom{2d}{d}$ ($\approx 10^{10}$ at $d=6$ and $\approx 10^{27}$ at $d=12$), elevating matrix condition numbers above $10^{16}$ so that double-precision solvers stall or produce spurious negative eigenvalues on feasible points. Multi-precision CPU solvers such as SDPA-GMP and SDPA-QD~\cite{Yamashita2012} mitigate precision loss via software arbitrary-precision arithmetic~\cite{HidaLiBailey2001}, but incur substantial runtime costs (for example, approximately three weeks on a desktop workstation for $B_4(22,8,10)$ in~\cite{Polak2019}) and still output floating-point approximations rather than exact algebraic certificates.
+\item \emph{Pivot prime explosion and formal proof bottlenecks.} Converting an approximate dual matrix $S \in \Sym^m$ into an exact rational positive semidefinite certificate $S_{\Q} \succeq 0$ via naive rational Cholesky or $LDL^\top$ factorization causes pivot denominators to accumulate prime factors exponentially in the block order $m$. Even when rational certificates are verified by an external script---as in verified interval approaches such as VSDP~\cite{Jansson2006}, rational rounding schemes for sphere packings~\cite{Dostert2021}, or reflexive Coq verification in ValidSDP~\cite{MartinDorelRoux2017,RouxVoroninSankaranarayanan2018}---translating thousands of rational matrix and dual-residual inequalities into a foundational proof-assistant kernel such as \texttt{Lean~4}~\cite{MouraUllrich2021} without invoking unverified compiler evaluation (\texttt{native\_decide}) can exceed kernel reduction limits unless the certificate representation and arithmetic checkers are co-designed for linear-time kernel reduction.
+\end{enumerate}
+
+\subsection{Contributions and Software Scope}
+
+This paper introduces \texttt{KernelSDP}, an open-source software package designed to bridge GPU-accelerated numerical conic-semidefinite optimization, zero-floating-point rational certification, and pure-kernel \texttt{Lean~4} theorem generation. Table~\ref{tab:software_comparison} summarizes how \texttt{KernelSDP} compares with existing optimization and verification packages.
+
+\begin{table}[htbp]
+\centering
+\caption{Comparison of capabilities across semidefinite optimization and formal certification tools.}
+\label{tab:software_comparison}
+\scriptsize
+\setlength{\tabcolsep}{2.4pt}
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+Software & Precision & GPU & Exact $\Q$ Cert. & Zero-Float Verifier & Formal Kernel \\
+\midrule
+Clarabel~\cite{GoulartChen2024} / CSDP & \texttt{float64} & No & No & No & No \\
+SDPA-QD/GMP~\cite{Yamashita2012} & 212-bit / GMP & No & No & No & No \\
+VSDP~\cite{Jansson2006} & Interval \texttt{f64} & No & Interval & MATLAB / INTLAB & No \\
+ValidSDP~\cite{MartinDorelRoux2017} & \texttt{f64} + $\Q$ & No & Rational SOS & Coq (\texttt{vm\_compute}) & Coq VM \\
+\texttt{KernelSDP} (ours) & \texttt{f64} + 106/212b & CUDA & Bareiss / SDD-SOS & Python stdlib ($\Q$/$\Z$) & \texttt{Lean~4} (\texttt{rfl}) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Specifically, our contributions are fourfold:
+\begin{enumerate}
+\item \textbf{Exact Intermediate Representation and Pure-Kernel \texttt{Lean~4} Soundness (Section~\ref{sec:ir_lean4}).} We define a lossless string-rational block-SDP schema (\texttt{exactsdp.problem.v1}), an exact rational SDPA-sparse (\texttt{.dat-s}) parser/writer, and a zero-dependency \texttt{Lean~4} soundness library (\texttt{ExactSDPCert}, importing only \texttt{Lean~4} \texttt{Init}). Theorems~\ref{thm:lean_sos} and~\ref{thm:lean_conic} establish exact integer-cleared pivoted $LDL^\top$ quadratic-form nonnegativity and universal conic weak duality. By pairing linear-time paired-list defect traversal (\texttt{checkDefectList}) with structural logarithmic-depth range quantification (\texttt{allRangeFuel}), emitted certificates with $1{,}500+$ 45-digit integer dual variables reduce inside the pure \texttt{Lean~4} kernel via \texttt{rfl} with zero \texttt{sorry} declarations and zero \texttt{native\_decide} calls.
+\item \textbf{Conditioning Compression, 106/212-Bit CUDA Kernels, and Fraction-Free Certification (Section~\ref{sec:gpu_cert}).} We combine sample-clustered Chebyshev--Fekete QR preconditioning and exact rational basis replay with hardware \texttt{\_\_fma\_rn} 106-bit double-double (\texttt{dd\_real}) and 212-bit quad-double (\texttt{qd\_real}) CUDA GEMM and panel Cholesky kernels (governed by a configurable duty-cycle throttle and backed by exact fixed-point CPU fallbacks). For exact certification, Proposition~\ref{prop:bareiss} implements fraction-free Bareiss symmetric pivoted $LDL^\top$ factorization over $\Z$ (eliminating intermediate rational \texttt{gcd} bottlenecks in \texttt{exactsdp.conic\_dual.v1}), while Theorem~\ref{thm:sdd_sos} provides Cholesky-free dyadic-core plus SDD-SOS rounding for polynomial SDPs (\texttt{exactsdp.poly\_sdd\_sos.v1}).
+\item \textbf{Multi-Block Fiber-Projected Constant-Weight Hierarchies $B_4^+$ and $A_4^+$ (Section~\ref{sec:andw}).} Building on Polak's quadruple-codeword hierarchies $B_4(n,d,w)$ and $A_4(n,d,w)$~\cite{Polak2019}, we establish exact $\pm 1$ unordered-pair involution splitting on $|D|=2$, common-nullspace principal-submatrix compression on $M_{4,\emptyset}$ (Proposition~\ref{prop:principal_nullspace}), and first-principles multi-block constant-weight fiber inequalities and subcode double-counting cuts across $\Omega_2, \Omega_3, \Omega_4$ (Theorem~\ref{thm:fiber_cuts}). Proposition~\ref{prop:dag_cascade} proves that these two-variable inequalities form a directed acyclic dominance graph $\Omega_4 \to \Omega_3 \to \Omega_2 \to \Omega_1$ that absorbs floating-point dual defects with zero box-penalty loss.
+\item \textbf{Cross-Domain Benchmarks and Certified Constant-Weight Code Bounds (Section~\ref{sec:experiments}).} We validate \texttt{KernelSDP} end-to-end on Lov\'asz $\vartheta(C_5)$, the three-dimensional Tammes problem at $N=16$ ($53.22244^\circ$), and the unrestricted binary code bound $A(18,6)\le 672$, and apply \texttt{KernelSDP} to open parameters in Brouwer's live constant-weight code table~\cite{BrouwerAndw} (accessed December~5, 2026; cf.\ also~\cite{AVZ2000,SHP2006,KKT2011,KT2013,Polak2019,Chang2026}), establishing \AndwTotalRecords{} certified upper-bound improvements (\AndwPrimRecords{} primitive).
+\end{enumerate}
+
+\paragraph{Explicit Trust Boundary.}
+To maintain complete clarity regarding formal versus computational verification, we distinguish two verification layers throughout this paper:
+\begin{itemize}
+\item \emph{Pure-kernel \texttt{Lean~4} formal proofs:} % BEGIN_AUTO_DECLS_1
+All $92$ audited declarations
+% END_AUTO_DECLS_1
+in \texttt{exactsdp/lean4}---comprising the general soundness theorems \texttt{intSOS\_quadForm\_nonneg} and \texttt{conicDualCert\_sound} in \texttt{ExactSDPCert.Basic}, together with the emitted $n_{\mathrm{var}}$-variable integer dual-defect bounds (\texttt{checkConicDualBound}, conditioned on the aggregated conic inequality \texttt{hdual}) and up to $k_{\max}$ integer SOS block witnesses per instance ($1/1$ for $\vartheta(C_5)$, $8/635$ for $A(18,6)$, and $6$ blocks per constant-weight certificate)---are checked directly by the \texttt{Lean~4} (\texttt{v4.35.0}) kernel using only the standard axioms \texttt{[propext, Classical.choice, Quot.sound]}, with zero \texttt{sorryAx} and zero \texttt{Lean.ofReduceBool} (\texttt{native\_decide}).
+\item \emph{GPU/CPU computation and zero-floating-point standard-library verification:} Interior-point solvers (\texttt{cpu\_solver.py}, \texttt{cuda\_solver.py}) and CUDA multi-precision kernels (\texttt{cuda\_dd106.py}, \texttt{cuda\_qd212.py}) are untrusted numerical oracles used solely to compute candidate dual multipliers. Every claimed bound in this paper (including 100\% of all PSD blocks---$635/635$ for $A(18,6)$, $30/30$ for Tammes $N=16$, and $196/196$ or $428/428$ for all \AndwTotalRecords{} constant-weight code bounds in Table~\ref{tab:andw_records}---as well as the exact rational matrix-pencil and cutting-plane aggregations yielding $(\gamma, r)$) is independently verified in exact rational and integer arithmetic by \texttt{exactsdp/standalone\_verifier.py}, which imports only the Python standard library and executes zero floating-point operations.
+\end{itemize}
+
+\section{Exact Problem Representation and Pure-Kernel \texttt{Lean~4} Soundness}
+\label{sec:ir_lean4}
+
+\subsection{Block-Diagonal Conic-Semidefinite Intermediate Representation}
+
+An instance of \texttt{ExactBlockSDP} over $\Q$ is specified by $n_{\mathrm{var}}$ decision variables $x = (x_0, \dots, x_{n_{\mathrm{var}}-1}) \in \R^{n_{\mathrm{var}}}$ with optional sign constraints $x_v \ge 0$ ($v \in \mathcal{N} \subseteq \{0,\dots,n_{\mathrm{var}}-1\}$) and rational upper bounds $x_v \le u_v \in \Q_{>0}$ ($v \in \mathcal{U}$), rational linear inequalities $\sum_{v} G_{j,v} x_v \le h_j$ ($1 \le j \le m_{\mathrm{cut}}$), rational linear equalities $\sum_{v} E_{i,v} x_v = b_i$ ($1 \le i \le m_{\mathrm{eq}}$), and $K$ rational symmetric matrix pencils
+\begin{equation}
+\label{eq:pencil}
+\mathcal{B}_k(x) := C_0^{(k)} + \sum_{v=0}^{n_{\mathrm{var}}-1} x_v C_{v+1}^{(k)} \succeq 0,
+\qquad C_r^{(k)} \in \Q^{d_k \times d_k} \text{ symmetric } (1 \le k \le K),
+\end{equation}
+maximizing the rational affine objective
+\begin{equation}
+\label{eq:primal_obj}
+\mathrm{val}(x) := \beta_0 + \beta_1 \sum_{v=0}^{n_{\mathrm{var}}-1} c_v x_v,
+\qquad \beta_0 \in \Q,\quad \beta_1 \in \Q_{\ge 0},\quad c_v \in \Q.
+\end{equation}
+In \texttt{exactsdp.problem.v1}, every scalar rational $p/q \in \Q$ is serialized losslessly as a reduced string pair \texttt{["p", "q"]}, while positive floating-point variable and row congruence weights $(v_{\mathrm{scale}}, d_{\mathrm{scale}})$ are stored exclusively as transient solver hints that never alter the exact rational problem~\eqref{eq:pencil}--\eqref{eq:primal_obj}. The module \texttt{exactsdp/sdpa\_io.py} provides bidirectional conversion with the standard SDPA-sparse (\texttt{.dat-s}) format, parsing both decimal/scientific tokens and exact \texttt{p/q} rational tokens directly into \texttt{fractions.Fraction} without intermediate binary floating-point rounding.
+
+\subsection{Conic Weak Duality and Integer-Cleared \texttt{Lean~4} Verification}
+
+Let $S_k \in \Q^{d_k \times d_k}$ ($S_k \succeq 0$), $y \in \Q_{\ge 0}^{m_{\mathrm{cut}}}$, $\mu \in \Q^{m_{\mathrm{eq}}}$, and $w^{\mathrm{ub}} \in \Q_{\ge 0}^{\mathcal{U}}$ be rational dual multipliers. For any primal-feasible $x$, taking inner products with~\eqref{eq:pencil} and the polyhedral constraints yields the exact rational aggregation
+\begin{equation}
+\label{eq:dual_agg}
+\begin{aligned}
+0 &\le \sum_{k=1}^K \langle S_k, \mathcal{B}_k(x) \rangle
++ \sum_{j=1}^{m_{\mathrm{cut}}} y_j \Bigl(h_j - \sum_v G_{j,v} x_v\Bigr)
++ \sum_{i=1}^{m_{\mathrm{eq}}} \mu_i \Bigl(b_i - \sum_v E_{i,v} x_v\Bigr)\\
+&\quad + \sum_{v \in \mathcal{U}} w_v^{\mathrm{ub}} (u_v - x_v)
+= \gamma + \sum_{v=0}^{n_{\mathrm{var}}-1} r_v x_v,
+\end{aligned}
+\end{equation}
+where the dual constant $\gamma \in \Q$ and dual residual vector $r \in \Q^{n_{\mathrm{var}}}$ are defined by
+\begin{align}
+\label{eq:gamma_def}
+\gamma &:= \sum_{k=1}^K \langle S_k, C_0^{(k)} \rangle + \sum_{j=1}^{m_{\mathrm{cut}}} y_j h_j + \sum_{i=1}^{m_{\mathrm{eq}}} \mu_i b_i + \sum_{v \in \mathcal{U}} w_v^{\mathrm{ub}} u_v,\\
+\label{eq:rvec_def}
+r_v &:= \sum_{k=1}^K \langle S_k, C_{v+1}^{(k)} \rangle - \sum_{j=1}^{m_{\mathrm{cut}}} y_j G_{j,v} - \sum_{i=1}^{m_{\mathrm{eq}}} \mu_i E_{i,v} - \mathbf{1}_{v \in \mathcal{U}} w_v^{\mathrm{ub}}.
+\end{align}
+
+To verify positive semidefiniteness of $S_k$ and the bound implied by~\eqref{eq:dual_agg} inside the \texttt{Lean~4} kernel using only arbitrary-precision \texttt{Int} arithmetic (with zero dependency on \texttt{Mathlib} or rational field tactics), we clear denominators into integers as follows.
+
+\begin{theorem}[Exact Integer Weighted SOS Positivity; {\normalfont\texttt{ExactSDPCert.\allowbreak intSOS\_quadForm\_nonneg}}]
+\label{thm:lean_sos}
+Let $S \in \Z^{d \times d}$, $\delta \in \Z_{>0}$, and let $\{(w_r, \ell^{(r)})\}_{r=1}^R \subset \Z_{\ge 0} \times \Z^d$ satisfy the entrywise integer identity
+\begin{equation}
+\label{eq:int_sos_id}
+\delta S_{i,j} = \sum_{r=1}^R w_r \ell_i^{(r)} \ell_j^{(r)}
+\qquad \text{for all } 0 \le i, j < d.
+\end{equation}
+Then for every integer vector $v \in \Z^d$, the quadratic form $Q_S(v) := \sum_{i=0}^{d-1}\sum_{j=0}^{d-1} S_{i,j} v_i v_j$ satisfies $Q_S(v) \ge 0$.
+\end{theorem}
+
+\begin{proof}
+Multiplying $Q_S(v)$ by $\delta > 0$ and substituting~\eqref{eq:int_sos_id} gives
+\[
+\delta Q_S(v) = \sum_{i=0}^{d-1}\sum_{j=0}^{d-1} \Bigl(\sum_{r=1}^R w_r \ell_i^{(r)} \ell_j^{(r)}\Bigr) v_i v_j
+= \sum_{r=1}^R w_r \Bigl(\sum_{i=0}^{d-1} \ell_i^{(r)} v_i\Bigr)^2 \ge 0,
+\]
+since $w_r \ge 0$ and squares in $\Z$ are nonnegative. Because $\delta > 0$ and $\Z$ is an ordered integral domain, $Q_S(v) < 0$ would imply $\delta Q_S(v) < 0$, a contradiction; hence $Q_S(v) \ge 0$.
+\end{proof}
+
+\begin{theorem}[Universal Integer-Cleared Conic Weak Duality; {\normalfont\texttt{ExactSDPCert.\allowbreak conicDualCert\_sound}}]
+\label{thm:lean_conic}
+Let $c, r \in \Z^{n_{\mathrm{var}}}$ and integers $\gamma_{\Z}, \lambda_{\Z}, \beta_{0,\Z}, \beta_{1,\Z}, D_{\beta}, B_{\mathrm{num}}, B_{\mathrm{den}} \in \Z$ satisfy $\lambda_{\Z} > 0$, $D_{\beta} > 0$, $B_{\mathrm{den}} > 0$, $\beta_{1,\Z} \ge 0$,
+\begin{equation}
+\label{eq:defect_int}
+r_v + \lambda_{\Z} c_v \le 0 \quad (0 \le v < n_{\mathrm{var}}),
+\qquad\text{and}\qquad
+(\beta_{0,\Z}\lambda_{\Z} + \beta_{1,\Z}\gamma_{\Z}) B_{\mathrm{den}} \le B_{\mathrm{num}} D_{\beta} \lambda_{\Z}.
+\end{equation}
+Then for every $x \in \Z_{\ge 0}^{n_{\mathrm{var}}}$ and scale $D_x \in \Z_{>0}$ satisfying the scaled dual inequality $0 \le \gamma_{\Z} D_x + \sum_{v=0}^{n_{\mathrm{var}}-1} r_v x_v$, we have
+\begin{equation}
+\label{eq:conic_bound_int}
+B_{\mathrm{den}} \Bigl(\beta_{0,\Z} D_x + \beta_{1,\Z} \sum_{v=0}^{n_{\mathrm{var}}-1} c_v x_v\Bigr) \le B_{\mathrm{num}} D_{\beta} D_x,
+\end{equation}
+which divides by $B_{\mathrm{den}} D_{\beta} D_x > 0$ over $\Q$ to give $\frac{\beta_{0,\Z}}{D_\beta} + \frac{\beta_{1,\Z}}{D_\beta}\sum_v c_v \frac{x_v}{D_x} \le \frac{B_{\mathrm{num}}}{B_{\mathrm{den}}}$.
+\end{theorem}
+
+\begin{proof}
+Since $x_v \ge 0$ and $r_v + \lambda_{\Z} c_v \le 0$ for each $0 \le v < n_{\mathrm{var}}$, summing $(r_v + \lambda_{\Z} c_v)x_v \le 0$ yields $\sum_v r_v x_v + \lambda_{\Z} \sum_v c_v x_v \le 0$. Combining this with $0 \le \gamma_{\Z} D_x + \sum_v r_v x_v$ gives $\lambda_{\Z} \sum_v c_v x_v \le \gamma_{\Z} D_x$. Multiplying by $\beta_{1,\Z} \ge 0$, adding $\lambda_{\Z} \beta_{0,\Z} D_x$, and multiplying by $B_{\mathrm{den}} > 0$ yields
+\[
+\lambda_{\Z} B_{\mathrm{den}} \Bigl(\beta_{0,\Z} D_x + \beta_{1,\Z} \sum_v c_v x_v\Bigr)
+\le (\beta_{0,\Z}\lambda_{\Z} + \beta_{1,\Z}\gamma_{\Z}) B_{\mathrm{den}} D_x
+\le \lambda_{\Z} B_{\mathrm{num}} D_{\beta} D_x,
+\]
+where the second inequality multiplies the second relation in~\eqref{eq:defect_int} by $D_x > 0$. Cancelling $\lambda_{\Z} > 0$ establishes~\eqref{eq:conic_bound_int}.
+\end{proof}
+
+Note that Theorem~\ref{thm:lean_conic} assumes nonnegativity across all $n_{\mathrm{var}}$ variables ($\mathcal{N} = \{0,\dots,n_{\mathrm{var}}-1\}$, which holds for all coding and graph benchmarks in Section~\ref{sec:experiments}) and takes the scaled dual inequality $0 \le \gamma_{\Z} D_x + \sum_v r_v x_v$ (\texttt{hdual}) as an explicit hypothesis; for instances with free variables $v \notin \mathcal{N}$, \texttt{standalone\_verifier.py} enforces exact zero residual $r_v + \lambda_{\mathrm{obj}} c_v = 0$ alongside verifying the full matrix-pencil aggregation~\eqref{eq:dual_agg}--\eqref{eq:rvec_def}.
+
+\paragraph{Kernel Reduction Engineering ($O(n_{\mathrm{var}})$ List Traversal vs.\ $O(n_{\mathrm{var}}^2)$ Array Indexing).}
+Inside the pure \texttt{Lean~4} kernel (\texttt{whnf}, without bytecode evaluation via \texttt{native\_decide}), an \texttt{Array Int} value is represented logically as \texttt{Array.mk (toList : List Int)}. Consequently, random indexing \texttt{arr.getD v 0} inside a loop over $0 \le v < n_{\mathrm{var}}$ unfolds \texttt{List} prefixes in $O(v)$ steps per access, incurring $\Theta(n_{\mathrm{var}}^2)$ kernel reduction steps ($\approx 2.24 \times 10^6$ list traversals at $n_{\mathrm{var}}=1{,}497$, exceeding standard heartbeat limits on 45-digit integers). In \texttt{ExactSDPCert/Basic.lean}, we eliminate this bottleneck by representing $c$ and $r$ as right-associated chunked \texttt{List Int} literals \texttt{([...]\ ++\ ([...]\ ++\ ...))} and verifying $r_v + \lambda_{\Z} c_v \le 0$ via simultaneous structural recursion (\texttt{checkDefectList}), reducing kernel complexity from $\Theta(n_{\mathrm{var}}^2)$ to strictly $\Theta(n_{\mathrm{var}})$ steps. For two-dimensional matrix checks in \texttt{checkIntSOS}, we employ a structural binary-splitting quantifier \texttt{allRangeFuel} of recursion depth $\lceil \log_2 d \rceil + 1 \le 24$, avoiding non-reducible \texttt{WellFounded.fix} terms so \texttt{rfl} closes every generated certificate directly.
+
+\section{Conditioning Compression, Multi-Precision CUDA Kernels, and Fraction-Free Certification}
+\label{sec:gpu_cert}
+
+\subsection{Orthogonal Basis Preconditioning vs.\ Monomial Expansion}
+
+In polynomial semidefinite bounds such as the Bachoc--Vallentin three-point spherical code relaxation~\cite{BachocVallentin2008}, constraint functionals evaluate linear combinations of Gegenbauer polynomials $P_k^{(n)}$ of degree up to $2d$ on $[-1, s]$. Expressing degree-$2d$ polynomials in the monomial basis $\{1, u, \dots, u^{2d}\}$ amplifies intermediate coefficients by $\sim 3^{2d}\binom{2d}{d}$; at $d=12$ (used for the Tammes problem at $N=16$), monomial coefficients reach $10^{27}$, so double-precision evaluation suffers catastrophic cancellation exceeding $10^{11}$.
+
+In \texttt{exactsdp/preconditioner.py} and \texttt{exactsdp/domains/spherical\_3pt.py}, all solver computations remain in sample-clustered Chebyshev--Lobatto and approximate Fekete QR bases~\cite{BosDeMarchiVianello2010}:
+\begin{enumerate}
+\item On $[-1, s]$, Chebyshev--Lobatto nodes mixed with boundary-clustered rational points generate a candidate evaluation grid $X$; column-pivoted QR selects well-conditioned interpolation nodes, and thin QR orthogonalizes the Vandermonde column space to Euclidean condition number $\kappa_2 \approx 1.00$.
+\item To preserve exact rational reproducibility when mapping dual Gram matrices back to polynomial identities, \texttt{replay\_rational\_chebyshev\_basis} records the floating-point upper-triangular factor $R$, rounds $R^{-1}$ to dyadic rationals $\Z[1/2^b]$, and replays the exact change-of-basis over \texttt{fractions.Fraction}. Because any invertible congruence $Y \mapsto T^\top Y T$ preserves the positive semidefinite cone, numerical conditioning is compressed without introducing any approximation into the certified bound.
+\end{enumerate}
+
+\subsection{106-Bit Double-Double and 212-Bit Quad-Double CUDA Kernels}
+
+When an SDP approaches a degenerate optimal face or involves high-degree moment blocks whose Schur complement $H$ has condition number $\kappa_2(H) \in [10^{14}, 10^{45}]$, IEEE~754 \texttt{float64} ($53$ significand bits) loses all significant digits during Cholesky factorization. In \texttt{exactsdp/cuda\_dd106.py} and \texttt{exactsdp/cuda\_qd212.py}, we implement self-contained CUDA C++ kernels compiled via \texttt{cupy.RawKernel} using hardware IEEE-rounded fused multiply-add intrinsics (\texttt{\_\_dadd\_rn}, \texttt{\_\_dmul\_rn}, \texttt{\_\_fma\_rn})~\cite{HidaLiBailey2001}:
+\begin{itemize}
+\item \texttt{cuda\_dd106.py} represents each real scalar as a non-overlapping double-double pair $(x_{\mathrm{hi}}, x_{\mathrm{lo}})$ ($106$ significand bits, $\approx 31.9$ decimal digits), providing tiled $16\times 16$ shared-memory GEMM, fused panel Cholesky factorization, and triangular solves.
+\item \texttt{cuda\_qd212.py} represents each scalar as a four-component quad-double tuple $(x_0, x_1, x_2, x_3)$ ($212$ significand bits, $\approx 63.8$ decimal digits) with Knuth two-sum renormalization and four-level FMA accumulation, resolving SPD systems with $\kappa_2(H) > 10^{40}$ where both \texttt{float64} and 106-bit arithmetic fail.
+\item Both modules incorporate an automatic pure-\texttt{int} fixed-point CPU fallback ($112$-bit and $240$-bit integer arithmetic) so the entire test and verification suite executes deterministically on machines without NVIDIA GPUs, as well as a configurable duty-cycle governor (\texttt{exactsdp/throttle.py}) that inserts proportional micro-sleeps after kernel launches to cap sustained workstation GPU load.
+\end{itemize}
+
+\subsection{Fraction-Free Bareiss $LDL^\top$ and Dyadic-Core SDD-SOS Rounding}
+
+Once a numerical solver produces approximate dual multipliers $(\tilde{S}_k, \tilde{y}, \tilde{\mu})$, \texttt{exactsdp/rational\_cert.py} constructs a 100\% exact rational certificate via two complementary algebraic mechanisms.
+
+\begin{proposition}[Fraction-Free Bareiss Symmetric Pivoted $LDL^\top$]
+\label{prop:bareiss}
+Let $M \in \Q^{m \times m}$ be symmetric, let $L_{\mathrm{den}} := \lcm_{0 \le i \le j < m} \mathrm{den}(M_{i,j}) \in \Z_{>0}$, and set $A^{(0)} := L_{\mathrm{den}} M \in \Z^{m \times m}$ and $p_{-1} := 1$. Suppose at each step $k = 0, \dots, r-1$ ($r \le m$), symmetric diagonal pivoting selects $i^* = \arg\max_{i \ge k} A^{(k)}_{i,i}$, swaps row/column $k$ and $i^*$ in place so that $p_k := A^{(k)}_{k,k} > 0$, and updates the trailing submatrix for $i, j > k$ by
+\begin{equation}
+\label{eq:bareiss_update}
+A^{(k+1)}_{i,j} := \frac{p_k A^{(k)}_{i,j} - A^{(k)}_{i,k} A^{(k)}_{k,j}}{p_{k-1}}.
+\end{equation}
+Then every division in~\eqref{eq:bareiss_update} is exact over $\Z$ with zero remainder, and if either $r = m$ or $A^{(r)}_{i,j} = 0$ for all $i, j \ge r$, then $M \succeq 0$ with exact rational pivoted $P M P^\top = L D L^\top$ given by
+\begin{equation}
+\label{eq:bareiss_ld}
+D_k = \frac{p_k}{L_{\mathrm{den}} p_{k-1}} > 0 \quad (0 \le k < r),
+\qquad
+L_{i,k} = \frac{A^{(k)}_{i,k}}{p_k} \quad (k < i < m),
+\end{equation}
+and $D_k = 0$, $L_{i,k} = 0$ for $r \le k < m$.
+\end{proposition}
+
+\begin{proof}
+By Sylvester's determinantal identity (Dodgson--Bareiss condensation), after permuting by $P$, $A^{(k)}_{i,j}$ equals the $(k+1)\times(k+1)$ minor $\det A^{(0)}_{\{0,\dots,k-1,i\},\{0,\dots,k-1,j\}}$, which is an integer; in particular $p_{k-1} = \det A^{(0)}_{0..k-1,0..k-1} > 0$ divides $p_k A^{(k)}_{i,j} - A^{(k)}_{i,k} A^{(k)}_{k,j}$ over $\Z$. Moreover, the exact Schur complement $S^{(k)}$ of $A^{(0)}_{0..k-1,0..k-1}$ satisfies $A^{(k)} = p_{k-1} S^{(k)}$, whence $D_k = S^{(k)}_{k,k} / L_{\mathrm{den}} = p_k / (L_{\mathrm{den}} p_{k-1}) > 0$ and $L_{i,k} = S^{(k)}_{i,k} / S^{(k)}_{k,k} = A^{(k)}_{i,k} / p_k$. When $p_r = 0$ and the trailing block vanishes identically, $S^{(r)} = 0$, completing $P M P^\top = L D L^\top \succeq 0$.
+\end{proof}
+
+Proposition~\ref{prop:bareiss} replaces $\Theta(m^3)$ rational \texttt{gcd} normalizations over growing multi-hundred-digit fractions with pure integer multiplications and exact divisions \texttt{divmod}, accelerating both certificate generation and the zero-floating-point stdlib verifier (\texttt{standalone\_verifier.py}) by orders of magnitude on blocks of order $m \in [25, 80]$.
+
+For polynomial SDPs (\texttt{exactsdp.poly\_sdd\_sos.v1}) where $S_{\Q}$ must simultaneously satisfy exact polynomial coefficient identities and retain short dyadic denominators, we employ Cholesky-free dyadic-core plus SDD-SOS decomposition:
+
+\begin{theorem}[Dyadic-Core + SDD-SOS Positivity without Pivot Prime Explosion]
+\label{thm:sdd_sos}
+Let $M \in \Q^{s \times s}$ be symmetric with minimum eigenvalue $\lambda_{\min}(M) > 0$. Choose $h \in \N$ such that $\eta := 2^{-h} \le 0.35\,\lambda_{\min}(M)$. If a fixed-point dyadic $LDL^\top$ approximation produces $L_0 \in \Z[1/2^b]^{s \times s}$ (unit lower triangular) and $D_0 \in \Z[1/2^b]_{>0}^s$ such that the rational remainder $R := M - L_0 \diag(D_0) L_0^\top$ satisfies $\|R - \eta I\|_{\infty,\mathrm{row}} := \max_i \sum_{j=1}^s |R_{i,j} - \eta \delta_{i,j}| \le \eta$, then $R$ is diagonally dominant over $\Q$ with nonnegative diagonal slacks $\sigma_i := R_{i,i} - \sum_{j \ne i} |R_{i,j}| \ge 0$, and for every $v \in \R^s$,
+\begin{equation}
+\label{eq:sdd_sos_decomp}
+v^\top M v = \sum_{r=1}^s D_{0,r} (L_0^\top v)_r^2 + \sum_{i=1}^s \sigma_i v_i^2 + \sum_{1 \le i < j \le s} |R_{i,j}| \bigl(v_i + \mathrm{sgn}(R_{i,j}) v_j\bigr)^2 \ge 0,
+\end{equation}
+where every denominator in $(L_0, D_0)$ divides $2^b$ and every denominator in the reconstructed core $L_0 \diag(D_0) L_0^\top$ divides $2^{3b}$.
+\end{theorem}
+
+\begin{proof}
+For each row $i$, $\eta - R_{i,i} + \sum_{j \ne i} |R_{i,j}| \le |R_{i,i} - \eta| + \sum_{j \ne i} |R_{i,j}| \le \|R - \eta I\|_{\infty,\mathrm{row}} \le \eta$, so $\sigma_i = R_{i,i} - \sum_{j \ne i} |R_{i,j}| \ge 0$. Expanding the right-hand side of~\eqref{eq:sdd_sos_decomp} recovers $v^\top (L_0 \diag(D_0) L_0^\top + R) v = v^\top M v$, and every term is a nonnegative rational multiple of a square.
+\end{proof}
+
+\section{Multi-Block Fiber-Projected Semidefinite Hierarchies for Constant-Weight Codes}
+\label{sec:andw}
+
+Let $\mathcal{F}_{n,w} := \{u \in \{0,1\}^n : \wt(u) = w\}$ denote the Johnson space of weight-$w$ binary words, and let $A(n,d,w)$ be the maximum cardinality of a code $C \subseteq \mathcal{F}_{n,w}$ such that the Hamming distance $d_H(u,v)$ satisfies $d_H(u,v) \ge d$ for all distinct $u, v \in C$. Since $d_H(u,v) = 2(w - |u \cap v|)$ is even on $\mathcal{F}_{n,w}$ and $A(n,d,w) = A(n,d,n-w)$, we assume without loss of generality that $d$ is even and $d/2 \le w \le \lfloor n/2 \rfloor$.
+
+\subsection{Polak's Hierarchies, $\pm 1$ Involution Splitting, and Common-Nullspace Compression}
+
+Following Polak~\cite{Polak2019}, let $\mathcal{C}_k := \{S \subseteq \mathcal{F}_{n,w} : |S| \le k,\; d_{\min}(S) \ge d\}$, and for $D \in \mathcal{C}_j$ set $\mathcal{C}_j(D) := \{C \in \mathcal{C}_j : D \subseteq C,\; |D| + 2|C \setminus D| \le j\}$. For a $G$-invariant function $x : \mathcal{C}_4 \to \R_{\ge 0}$ under $G = S_n$ with $x(\emptyset)=1$, let $y(\omega)$ be the common value of $x$ on each $S_n$-orbit $\omega \in \Omega_4(n,d,w)$ of nonempty codes in $\mathcal{C}_4$, and let $M_{j,D}(y)$ be the $\mathcal{C}_j(D) \times \mathcal{C}_j(D)$ moment matrix $(x(C \cup C'))$. Polak's bound $A_4(n,d,w)$ maximizes $\binom{n}{w} y(\omega_0)$ (where $\omega_0$ is the singleton orbit) subject to $M_{4,\emptyset}(y) \succeq 0$, $M_{4,D}(y) \succeq 0$ for $|D|=2$, and $y(\omega) \ge 0$; the intermediate relaxation $B_4(n,d,w)$ replaces $M_{4,\emptyset}(y) \succeq 0$ with $M_{2,\emptyset}(y) \succeq 0$ and $M_{3,D}(y) \succeq 0$ for $|D|=1$, satisfying $A_3(n,d,w) \ge B_4(n,d,w) \ge A_4(n,d,w) \ge A(n,d,w)$~\cite[Proposition~1]{Polak2019}.
+
+Using Gijswijt's tableaux-differential algorithm~\cite{Gijswijt2009,Polak2019}, each moment matrix block-diagonalizes into pure-integer symmetric blocks indexed by partitions $\bm{\lambda} \vdash (t, w-t, t, n-w-t)$ of height at most $2$ (for $|D| \in \{1,2\}$ at distance $d_H(v_1,v_2)=2t$) and $\lambda \vdash n$ of height at most $2^s$ (for $D=\emptyset$, with $s=1$ in $B_4$ and $s=2$ in $A_4$). In \texttt{exactsdp/domains/constant\_weight.py}, we incorporate two exact algebraic reductions beyond~\cite{Polak2019}:
+
+\begin{enumerate}
+\item \emph{Square-root-free $\pm 1$ pair-swap splitting on $|D|=2$.} When $D = \{v_1, v_2\}$ has $t \ge d/2$, exchanging $v_1 \leftrightarrow v_2$ swaps coordinate blocks $1$ and $3$ (both of length $t$). Blocks with $\lambda_1 < \lambda_3$ are isomorphic duplicates of $(\lambda_3, \lambda_2, \lambda_1, \lambda_4)$ and are dropped; blocks with $\lambda_1 = \lambda_3$ commute with the involution $\sigma(i_1,i_2,i_3,i_4) = (i_3,i_2,i_1,i_4)$ and split over $\Z$ into symmetric ($e_u + e_{\sigma(u)}$) and antisymmetric ($e_u - e_{\sigma(u)}$) blocks of roughly half the order.
+\item \emph{Common-nullspace principal-submatrix reduction on $M_{4,\emptyset}$.} In $A_4(n,d,w)$, Polak block-diagonalizes $M_{4,\emptyset}$ on ordered pairs $(F^2)_d$, noting that reducing from ordered to unordered pairs would halve block dimensions~\cite[Section~3.2]{Polak2019}. Because $(N_\omega^{(2)})_{(\alpha,\beta),(\gamma,\delta)} = \mathbf{1}_{\{\alpha,\beta,\gamma,\delta\}\in\omega}$ depends only on the unordered set $\{\alpha,\beta,\gamma,\delta\}$, the entire antisymmetric subspace under $(\alpha,\beta)\leftrightarrow(\beta,\alpha)$ lies in the common kernel $\bigcap_{\omega \in \Omega_4} \ker M_\lambda(\omega)$, causing $\det M_\lambda(y) \equiv 0$ identically and violating Slater's interiority condition in primal-dual interior-point solvers.
+\end{enumerate}
+
+\begin{proposition}[Soundness and Equivalence of Common-Nullspace Principal Reduction]
+\label{prop:principal_nullspace}
+Let $\mathcal{M}(z) = \sum_{v=1}^m z_v A_v$ be a homogeneous symmetric matrix pencil of order $p$, and let $I \subseteq \{1,\dots,p\}$ be any index subset.
+\begin{enumerate}
+\item[\textup{(i)}] \textup{(Unconditional soundness)} For all $z \in \R^m$, $\mathcal{M}(z) \succeq 0 \implies \mathcal{M}_{I,I}(z) \succeq 0$.
+\item[\textup{(ii)}] \textup{(Exact equivalence under row span)} If every row $r \notin I$ of the horizontally concatenated matrix $[A_1 \mid \cdots \mid A_m]$ is a linear combination of the rows indexed by $I$, then $\mathcal{M}(z) \succeq 0 \iff \mathcal{M}_{I,I}(z) \succeq 0$ for all $z \in \R^m$.
+\end{enumerate}
+\end{proposition}
+
+\begin{proof}
+Part~(i) is immediate by padding any vector $u \in \R^{|I|}$ with zeros outside $I$. For~(ii), the row-span hypothesis means that there exists a constant matrix $P \in \R^{|I| \times p}$ (with $P_{*,I} = I_{|I|}$) such that $A_v = P^\top (A_v)_{I,*}$ for every $1 \le v \le m$. Restricting columns to $I$ gives $(A_v)_{*,I} = P^\top (A_v)_{I,I}$. Since $A_v$ and $(A_v)_{I,I}$ are symmetric, transposing yields $(A_v)_{I,*} = (A_v)_{*,I}^\top = (A_v)_{I,I} P$, and substituting back gives $A_v = P^\top (A_v)_{I,I} P$ for every $1 \le v \le m$. Summing over $v$ yields $\mathcal{M}(z) = P^\top \mathcal{M}_{I,I}(z) P$, whence $w^\top \mathcal{M}(z) w = (P w)^\top \mathcal{M}_{I,I}(z) (P w) \ge 0$ for all $w \in \R^p$ whenever $\mathcal{M}_{I,I}(z) \succeq 0$.
+\end{proof}
+
+Proposition~\ref{prop:principal_nullspace}(i) guarantees that even when $I$ is selected numerically via orthogonalized QR pivoting at generic random points, the resulting integer principal submatrix $\mathcal{M}_{I,I}(z) \succeq 0$ is unconditionally a valid semidefinite constraint on every code $C$, while part~(ii) shows that zero relaxation strength is lost when $I$ spans the row space.
+
+\subsection{Multi-Block Fiber Inequalities and Directed Acyclic Defect Absorption}
+
+Let $Q_B((m_1,u_1),\dots,(m_B,u_B); d)$ be the pure-integer recursive upper bound on $B$-block partitioned constant-weight codes ($B \in \{1, 2, 4, 8\}$), defined as $0$ if $u_b \notin \{0,\dots,m_b\}$ for some $b$, as $1$ if the active block set $\mathcal{A} := \{b : 0 < u_b < m_b\}$ satisfies $2\sum_{b \in \mathcal{A}} \min(u_b, m_b - u_b) < d$, and otherwise bounded via block complementation $u_b \leftrightarrow m_b - u_b$, coordinate-variance concavity over active blocks $b \in \mathcal{A}$,
+\begin{equation}
+\label{eq:concavity_bound}
+Q_B\bigl((m_b, u_b)_{b=1}^B; d\bigr) \le \max\Bigl\{ K \in \N : \sum_{b \in \mathcal{A}} \bigl[(m_b - \rho_b) q_b (K - q_b) + \rho_b (q_b + 1)(K - q_b - 1)\bigr] \ge \binom{K}{2} d \Bigr\},
+\end{equation}
+where $K u_b = q_b m_b + \rho_b$ ($0 \le \rho_b < m_b$ for $b \in \mathcal{A}$), together with the two Johnson inequalities $Q_B \le \lfloor \frac{m_b}{u_b} Q_B(m_b-1, u_b-1) \rfloor$ and $Q_B \le \lfloor \frac{m_b}{m_b-u_b} Q_B(m_b-1, u_b) \rfloor$ for $b \in \mathcal{A}$, residual-distance sub-block projections when $2\sum_{b \in S}\min(u_b, m_b - u_b) < d$, and tail-block merging for $B=8$.
+
+\begin{theorem}[Multi-Block Constant-Weight Fiber and Subcode Inequalities]
+\label{thm:fiber_cuts}
+Let $C \subseteq \mathcal{F}_{n,w}$ be any constant-weight code with minimum distance at least $d$, and let $y(\omega) := |\omega|^{-1} |\{S \in \omega : S \subseteq C\}|$ be its $S_n$-orbit moment vector on $\Omega_4(n,d,w)$, with normalized variables $z(\omega) := y(\omega)/y(\omega_0)$ ($z(\omega_0)=1$ in $B_4^+$) or $z(\omega) := \binom{n}{w} y(\omega)$ ($z(\omega_0)=|C|$ in $A_4^+$). Then $z$ satisfies all of the following pure-integer linear inequalities:
+\begin{enumerate}
+\item[\textup{(a)}] \textup{(Two-block pair-fiber bounds on $\Omega_2$)} For every $t \in \{d/2, \dots, w\}$,
+\begin{equation}
+\label{eq:cut_dcw2}
+\binom{w}{t}\binom{n-w}{t} z(\omega_{2,t}) \le Q_2\bigl((w, w-t), (n-w, t); d\bigr) z(\omega_0).
+\end{equation}
+\item[\textup{(b)}] \textup{(Fixed-ones and fixed-zeros subcode double-counting cuts on $\Omega_2$)} For every $s_1 \ge 0$, $s_2 \ge 1$ with $s_1 + s_2 \le w$, and for every $z_1 \ge 1$, $z_2 \ge 0$ with $n - z_1 - z_2 \ge w$,
+\begin{align}
+\label{eq:cut_ones_sub}
+\sum_{t=t_{\min}^{(1)}}^{w - s_1} \binom{w-t}{s_1}\binom{t}{s_2} N_t^{\mathrm{orb}}\, z(\omega_{2,t})
+&\le \binom{w}{s_1}\binom{n-w}{s_2} Q_1(n - s_1 - s_2, w - s_1 - s_2; d)\, z(\omega_0),\\
+\label{eq:cut_zeros_sub}
+\sum_{t=t_{\min}^{(0)}}^{t_{\max}^{(0)}} \binom{t}{z_1}\binom{n-w-t}{z_2} N_t^{\mathrm{orb}}\, z(\omega_{2,t})
+&\le \binom{w}{z_1}\binom{n-w}{z_2} Q_1(n - z_1 - z_2, w; d)\, z(\omega_0),
+\end{align}
+where $N_t^{\mathrm{orb}} := \binom{w}{t}\binom{n-w}{t}$, $t_{\min}^{(1)} := \max(d/2, s_2)$, $t_{\min}^{(0)} := \max(d/2, z_1)$, and $t_{\max}^{(0)} := \min(w, n - w - z_2)$.
+\item[\textup{(c)}] \textup{(Four-block triple-fiber and clique cuts on $\Omega_3$)} For every $t \in \{d/2,\dots,w\}$ with block lengths $\bm{n} = (t, w-t, t, n-w-t)$ and every valid fiber weight tuple $\bm{u} = (u_1,u_2,u_3,u_4)$ inducing $3$-orbit $\omega_3(\bm{u})$,
+\begin{equation}
+\label{eq:cut_qcw4}
+\Bigl(\prod_{r=1}^4 \binom{n_r}{u_r}\Bigr) z(\omega_3(\bm{u})) \le Q_4\bigl((n_r, u_r)_{r=1}^4; d\bigr) z(\omega_{2,t}),
+\end{equation}
+and for any subset $\mathcal{K}$ of distinct fiber tuples $\bm{u}$ satisfying $2\bigl(w - \sum_{r=1}^4 \max(0, u_r + u'_r - n_r)\bigr) < d$ for all $\bm{u}, \bm{u}' \in \mathcal{K}$ (including $\bm{u}=\bm{u}'$),
+\begin{equation}
+\label{eq:cut_clique}
+\sum_{\bm{u} \in \mathcal{K}} \Bigl(\prod_{r=1}^4 \binom{n_r}{u_r}\Bigr) z(\omega_3(\bm{u})) \le z(\omega_{2,t}).
+\end{equation}
+\item[\textup{(d)}] \textup{(Eight-block quadruple-fiber cuts on $\Omega_4$)} For every $\omega_4 \in \Omega_4$ with column-count projection $\bm{m} = (m_0,\dots,m_7)$ onto $3$-orbit $\omega_3$ and fourth-word local weights $\bm{u} = (u_0,\dots,u_7)$,
+\begin{equation}
+\label{eq:cut_ocw8}
+\Bigl(\prod_{b=0}^7 \binom{m_b}{u_b}\Bigr) z(\omega_4) \le Q_8\bigl((m_b, u_b)_{b=0}^7; d\bigr) z(\omega_3).
+\end{equation}
+\end{enumerate}
+Adjoining~\eqref{eq:cut_dcw2}--\eqref{eq:cut_ocw8} to $B_4(n,d,w)$ and $A_4(n,d,w)$ defines $B_4^+(n,d,w)$ and $A_4^+(n,d,w)$, which satisfy $A(n,d,w) \le A_4^+(n,d,w) \le B_4^+(n,d,w) \le B_4(n,d,w)$ and $A_4^+(n,d,w) \le A_4(n,d,w)$.
+\end{theorem}
+
+\begin{proof}
+If $|C| = 0$ (which is excluded when maximizing), all bounds hold trivially; assume $C \ne \emptyset$. Fix $v_1 \in C$. The words $v_2 \in C \setminus \{v_1\}$ at distance $2t$ from $v_1$ restrict on $\mathrm{supp}(v_1)$ (length $w$) and $[n]\setminus\mathrm{supp}(v_1)$ (length $n-w$) to a doubly-constant-weight code of weights $(w-t, t)$ and minimum distance at least $d$, so their count $N_t(v_1)$ satisfies $N_t(v_1) \le Q_2((w,w-t),(n-w,t);d)$. Averaging over $v_1 \in C$ and using $\frac{1}{|C|}\sum_{v_1 \in C} N_t(v_1) = \binom{w}{t}\binom{n-w}{t} \frac{y(\omega_{2,t})}{y(\omega_0)}$ proves~(a).
+
+For~\eqref{eq:cut_ones_sub}, fix $v_1 \in C$ and subsets $S_1 \subseteq \mathrm{supp}(v_1)$ ($|S_1|=s_1$) and $S_2 \subseteq [n]\setminus\mathrm{supp}(v_1)$ ($|S_2|=s_2 \ge 1$). Because $s_2 \ge 1$, $v_1$ does not contain $S_2$; deleting the $s_1+s_2$ coordinates $S_1 \cup S_2$ from $\{u \in C : S_1 \cup S_2 \subseteq \mathrm{supp}(u)\} \subseteq C \setminus \{v_1\}$ yields a constant-weight code of length $n-s_1-s_2$, weight $w-s_1-s_2$, and minimum distance at least $d$, whose size is at most $Q_1(n-s_1-s_2, w-s_1-s_2; d)$. Summing over all $\binom{w}{s_1}\binom{n-w}{s_2}$ pairs $(S_1,S_2)$ double-counts each $u \in C \setminus \{v_1\}$ at distance $2t$ exactly $\binom{w-t}{s_1}\binom{t}{s_2}$ times; averaging over $v_1 \in C$ yields~\eqref{eq:cut_ones_sub}. Replacing ones-containment by zeros-disjointness with $z_1 \ge 1$ (which again excludes $v_1$) analogously proves~\eqref{eq:cut_zeros_sub}.
+
+For~(c), if no pair in $C$ has distance $2t$ then $y(\omega_{2,t}) = y(\omega_3(\bm{u})) = 0$; otherwise, if each unordered $k$-subset in $\omega_k$ ($k \in \{3,4\}$) admits $m(\bm{u}; \omega_k) \ge 1$ ordered realizations landing in fiber $\bm{u}$ over ordered $(k-1)$-tuples in $\omega_{k-1}$, double-counting in $\mathcal{F}_{n,w}$ gives $m(\bm{u};\omega_k)|\omega_k| = m_{k-1}|\omega_{k-1}|\prod_r \binom{n_r}{u_r}$, so the symmetry multiplicity $m(\bm{u};\omega_k)$ cancels identically in $y(\omega_k)/y(\omega_{k-1})$. Averaging the number of third codewords $v_3 \in C \setminus \{v_1,v_2\}$ in fiber $\bm{u}$ over ordered pairs $(v_1,v_2) \in C^2$ at distance $2t$ therefore yields $\bigl(\prod_{r=1}^4 \binom{n_r}{u_r}\bigr) \frac{y(\omega_3(\bm{u}))}{y(\omega_{2,t})} \le Q_4((n_r,u_r)_{r=1}^4; d)$, proving~\eqref{eq:cut_qcw4}. Moreover, for any two words $u \in \text{fiber}(\bm{u})$ and $u' \in \text{fiber}(\bm{u}')$, their overlap on block $r$ is at least $\max(0, u_r + u'_r - n_r)$, so $d_H(u, u') \le 2\bigl(w - \sum_{r=1}^4 \max(0, u_r + u'_r - n_r)\bigr) < d$ for all $\bm{u},\bm{u}' \in \mathcal{K}$; thus at most one codeword of $C$ can lie in the disjoint union $\bigsqcup_{\bm{u}\in\mathcal{K}} \text{fiber}(\bm{u})$ of distinct fibers, proving~\eqref{eq:cut_clique}. Finally, averaging the count of fourth codewords $v_4 \in C \setminus \{v_1,v_2,v_3\}$ in fiber $\bm{u}$ over ordered triples in $\omega_3$ gives~\eqref{eq:cut_ocw8}. (In \texttt{constant\_weight.py}, subcode cuts~\eqref{eq:cut_ones_sub}--\eqref{eq:cut_zeros_sub} are generated up to order $s_1+s_2 \le 8$ and $z_1+z_2 \le 8$ with $z_1 \le 7$.)
+\end{proof}
+
+\begin{proposition}[Directed Acyclic Dual-Defect Cascade]
+\label{prop:dag_cascade}
+Order the variables of $\Omega_4(n,d,w)$ by cardinality grade $|\omega| \in \{1, 2, 3, 4\}$. Every variable in grade $k \in \{3, 4\}$ admits at least one inequality~\eqref{eq:cut_qcw4} or~\eqref{eq:cut_ocw8} of the form $a_\omega z(\omega) - b_\omega z(\pi(\omega)) \le 0$ with $a_\omega \in \Z_{>0}$, $b_\omega \in \Z_{\ge 0}$, and $|\pi(\omega)| = k - 1$, and every variable in grade $2$ satisfies~\eqref{eq:cut_dcw2} against $z(\omega_0)$. Consequently, incrementing the rational dual multipliers $y_j \ge 0$ along reverse topological order $k = 4 \to 3 \to 2$ eliminates any positive dual residual $r_\omega > 0$ at cost $O(|\Omega_4|)$, without requiring loose uniform box bounds $z(\omega) \le \binom{n}{w}$.
+\end{proposition}
+
+\begin{proof}
+Because $|\pi(\omega)| = |\omega| - 1$ strictly decreases the cardinality grade at each step, the directed graph $\omega \to \pi(\omega)$ has maximum path length $3$ and is acyclic. If $r_\omega + \lambda_{\mathrm{obj}} c_\omega = \delta_\omega > 0$ at grade $k \in \{3, 4\}$, adding $\Delta y = \delta_\omega / a_\omega > 0$ to the multiplier of $a_\omega z(\omega) - b_\omega z(\pi(\omega)) \le 0$ reduces the defect on $\omega$ to $0$ unequivocally over $\Q$ while adding $(b_\omega / a_\omega)\delta_\omega$ to $r_{\pi(\omega)}$ at grade $k-1$. At grade $2$, adding $\Delta y = \delta_{\omega_{2,t}} / \bigl(\binom{w}{t}\binom{n-w}{t}\bigr) > 0$ to~\eqref{eq:cut_dcw2} absorbs the remaining defect into $z(\omega_0)$.
+\end{proof}
+
+\section{Software Architecture, Benchmarks, and Certified Constant-Weight Code Bounds}
+\label{sec:experiments}
+
+\subsection{Package Structure and Command-Line Interface}
+
+\texttt{KernelSDP} is structured into modular subpackages totaling approximately $7{,}600$ core library lines of Python, CUDA C++, and \texttt{Lean~4} ($9{,}000$ lines including benchmark drivers and generated formal certificates):
+\begin{itemize}
+\item \texttt{exactsdp/ir.py}, \texttt{sdpa\_io.py}, \texttt{preconditioner.py}: exact rational problem representation, lossless \texttt{.dat-s} serialization, power-of-two equilibration, and Chebyshev--Fekete basis replay.
+\item \texttt{exactsdp/cpu\_solver.py}, \texttt{cuda\_solver.py}, \texttt{cuda\_dd106.py}, \texttt{cuda\_qd212.py}, \texttt{throttle.py}: Clarabel sparse conic solver integration (handling sparse instances below the $n_{\mathrm{var}} < 4{,}000$ Schur crossover, including the coding-theory instances below), block-eliminated GPU Schur-complement interior-point solver for large dense $n_{\mathrm{var}}$, 106-bit double-double and 212-bit quad-double CUDA linear algebra kernels with CPU fallbacks, and workstation duty-cycle throttling.
+\item \texttt{exactsdp/rational\_cert.py}, \texttt{standalone\_verifier.py}: Bareiss fraction-free $LDL^\top$ certifier, SDD-SOS polynomial certifier, DAG defect cascade, and the zero-floating-point Python standard-library verifier.
+\item \texttt{exactsdp/lean4\_emit.py} and \texttt{exactsdp/lean4/ExactSDPCert/Basic.lean}: automated pure-kernel \texttt{Lean~4} theorem generator and zero-dependency soundness library.
+\item \texttt{exactsdp/domains/}: plug-in domain builders for unrestricted binary codes (\texttt{binary\_codes.py}), three-point spherical codes (\texttt{spherical\_3pt.py}), and constant-weight binary codes (\texttt{constant\_weight.py}).
+\end{itemize}
+The command-line interface \texttt{kernelsdp solve <input.dat-s> -\{\}-cert <out.cert.json.xz> -\{\}-lean4 <Out.lean> -\{\}-verify-lean4} executes numerical optimization, exact rational rounding, zero-floating-point stdlib verification, and \texttt{Lean~4} kernel compilation in a single command.
+
+\subsection{Multi-Precision Linear Algebra and Cross-Domain Verification Benchmarks}
+
+All experiments were conducted on a Windows workstation equipped with an NVIDIA GeForce RTX~3090 GPU (24~GB VRAM) and Python~3.12, with CPU thread pools capped at $6$ threads and GPU duty-cycle throttling enabled (\texttt{sleep\_ratio = 0.45}).
+
+Table~\ref{tab:hilbert_cuda} reports forward error $\|\hat{x} - x^*\|_\infty$ on exact rational Hilbert linear systems $H_n x = b$ (with test vectors $x^*_i = (-1)^i(i+1)$ for $H_{16}$ and $x^*_i = 1/(i+1)$ for $H_{32}$, $0 \le i < n$), confirming on the RTX~3090 GPU that \texttt{cuda\_dd106} resolves systems at $\kappa_2 \approx 5\times 10^{22}$ where IEEE~754 \texttt{float64} Cholesky fails completely, and \texttt{cuda\_qd212} resolves systems at $\kappa_2 \approx 10^{47}$ where 106-bit arithmetic also fails.
+
+\begin{table}[htbp]
+\centering
+\caption{Multi-precision CUDA panel Cholesky forward error $\|\hat{x}-x^*\|_\infty$ on Hilbert matrices $H_n$.}
+\label{tab:hilbert_cuda}
+\footnotesize
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Matrix & Order $n$ & $\kappa_2(H_n)$ & \texttt{float64} Cholesky & \texttt{cuda\_dd106} (106-bit) & \texttt{cuda\_qd212} (212-bit) \\
+\midrule
+$H_{16}$ & $16$ & $\sim 5 \times 10^{22}$ & Fails (non-SPD) & $3.012 \times 10^{-11}$ (0.07\,s) & $< 10^{-30}$ (0.01\,s) \\
+$H_{32}$ & $32$ & $\sim 1 \times 10^{47}$ & Fails (non-SPD) & Fails (non-SPD) & $7.369 \times 10^{-21}$ (0.01\,s) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:cross_domain} summarizes the cross-domain regression benchmarks executed by \texttt{KernelSDP}: Lov\'asz $\vartheta(C_5)$ ($2$ variables, $1$ PSD block of order $6$, $1$ cut) via \texttt{.dat-s} round-trip and full pure-kernel \texttt{Lean~4} emission; the three-dimensional Tammes problem at $N=16$ ($n=3, d=12, s=59871/100000$, $600$ sample equations and $30$ PSD/SOS blocks, combining a fresh Arnoldi--Fekete IPM solve yielding $15.934082$ with zero-float stdlib verification of the bundled \texttt{exactsdp.poly\_sdd\_sos.v1} certificate yielding $15.93502280 < 16$ and $\theta(S^2,16) \le 53.22244^\circ < 53.27^\circ$); and the unrestricted binary code bound $A(18,6)\le 672$ ($1{,}497$ variables, $635$ PSD blocks, $4{,}587$ cuts, solved and certified from scratch with all $635$ PSD blocks verified by \texttt{standalone\_verifier.py} and the $1{,}497$-variable dual-defect bound plus $8$ SOS blocks kernel-checked in \texttt{BinaryCode\_18\_6.lean}).
+
+\begin{table}[htbp]
+\centering
+\caption{Cross-domain end-to-end verification benchmarks executed by \texttt{KernelSDP}.}
+\label{tab:cross_domain}
+\scriptsize
+\setlength{\tabcolsep}{2.5pt}
+\begin{tabular}{@{}llrrrl@{}}
+\toprule
+Instance & Schema & Vars / Blks & Num.\ Dual & Certified $\Q$ Bound & Verification \\
+\midrule
+$\vartheta(C_5)$ (\texttt{.dat-s}) & \texttt{conic\_dual.v1} & $2$ / $1$ & $2.236068$ & $2.23606798$ ($\le 2$) & Stdlib ($1/1$) + \texttt{Lean~4} (\texttt{rfl}) \\
+Tammes $N=16$ & \texttt{poly\_sdd\_sos.v1} & $600$ / $30$ & $15.934082$ & $15.93502280$ ($< 16$) & Stdlib zero-float SOS ($30/30$) \\
+$A(18,6)$ code & \texttt{conic\_dual.v1} & $1{,}497$ / $635$ & $672.724855$ & $672.73039241$ ($\le 672$) & Stdlib ($635/635$) + \texttt{Lean~4} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Certified Upper-Bound Improvements for Constant-Weight Binary Codes $A(n,d,w)$}
+
+To evaluate \texttt{KernelSDP} and the strengthened hierarchy $B_4^+(n,d,w)$ on open coding-theory parameters, we parsed both the two-dimensional grids ($n \le 32$) and the one-dimensional fixed-weight strip tables ($29 \le n \le 64$, extending~\cite{AVZ2000,SHP2006}) of Brouwer's online table of constant-weight binary codes~\cite{BrouwerAndw} (accessed December~5, 2026), incorporating published and communicated bounds from Schrijver~\cite{Schrijver2005}, Kang, Kim, and Toan~\cite{KKT2011}, Kim and Toan~\cite{KT2013}, Polak~\cite{Polak2019}, Rodriguez (\texttt{Rod} in~\cite{BrouwerAndw}, November~2026), and Chang~\cite{Chang2026}, and closed the baseline table to a fixed point under complement symmetry $A(n,d,w)=A(n,d,n-w)$ and both parts of the first Johnson bound:
+\begin{equation}
+\label{eq:johnson_closure}
+A(n,d,w) \le \Bigl\lfloor \frac{n}{w} A(n-1,d,w-1) \Bigr\rfloor,
+\qquad
+A(n,d,w) \le \Bigl\lfloor \frac{n}{n-w} A(n-1,d,w) \Bigr\rfloor.
+\end{equation}
+Before running the open-parameter sweep, we verified on known exact values and published benchmarks that $B_4^+(10,4,4) \le 30.00001$ ($A(10,4,4)=30$), $A_4^+(12,6,5) \le 12.48621$ ($A(12,6,5)=12$), and pure $B_4(17,6,7) \le 213.50936$ ($\lfloor B_4(17,6,7) \rfloor = 213$, matching~\cite[Table~2]{Polak2019}).
+
+Across open parameters with $|\Omega_4(n,d,w)| \le 1{,}500$ (solved via \texttt{solve\_clarabel} and certified via Proposition~\ref{prop:bareiss} and Proposition~\ref{prop:dag_cascade}), \texttt{KernelSDP} established \AndwTotalRecords{} strict certified upper-bound improvements over Brouwer's December~5, 2026 table and its Johnson closure~\eqref{eq:johnson_closure}, all \AndwPrimRecords{} of which are primitive improvements not implied via~\eqref{eq:johnson_closure} by smaller improved parameters in the sweep. Specifically, on $(31,10,7)$, $(32,10,7)$, and $(33,10,7)$ (where Brouwer's strip entry $150$ already tightens to $146 = \lfloor \frac{33}{7} A(32,10,6) \rfloor$ via $A(32,10,6)=31$), Polak's uncut hierarchy $B_4(n,d,w)$ yields floors $110$, $141$, and $154$ (none improving the baseline bounds $109$, $124$ [\texttt{Rod}], and $146$), whereas adjoining the multi-block constant-weight fiber and subcode cuts of Theorem~\ref{thm:fiber_cuts} lowers the certified bounds by $8$ to $19$ codewords to $102$, $122$, and $136$. Likewise, on $(33,10,8)$, $B_4^+$ lowers Brouwer's bound $511$ (uncut $B_4$: $510$) to $499$, strictly beating even the Johnson propagation $\lfloor \frac{33}{8}\cdot 122 \rfloor = 503$ of our improved bound $A(32,10,7)\le 122$. Every certificate is saved in \texttt{.cert.json.xz} format with 100\% of all PSD blocks ($196/196$ and $428/428$) verified in zero floating-point arithmetic by \texttt{standalone\_verifier.py}; moreover, for all \AndwLeanCount{} instances, the full $n_{\mathrm{var}}$-variable integer dual-defect bound and $6$ integer SOS blocks were automatically emitted and verified inside the pure \texttt{Lean~4} kernel (\texttt{ExactSDPCert/Generated/ConstantWeight\_*.lean}), bringing the total number of audited \texttt{Lean~4} declarations in \texttt{exactsdp/lean4} to % BEGIN_AUTO_DECLS_2
+all $92$ audited declarations
+% END_AUTO_DECLS_2
+(\texttt{scripts/verify\_axioms.lean}). Table~\ref{tab:andw_records} lists all \AndwTotalRecords{} certified improvements.
+
+% BEGIN_AUTO_TABLE
+% Auto-generated by generate_tables.py from verified_andw_summary.json --- DO NOT EDIT MANUALLY
+\begin{table}[htbp]
+\centering
+\caption{Certified upper-bound improvements on constant-weight binary codes $A(n,d,w)$ obtained by \texttt{KernelSDP} ($B_4^+(n,d,w)$) beyond Brouwer's table (accessed 5~December~2026), closed Johnson bounds, and uncut Polak $B_4(n,d,w)$. Bold entries mark strict improvements; $\star$ denotes primitive improvements not implied via Johnson recursion by smaller improved triples. Full PSD block factorizations and pencil aggregations are verified by \texttt{standalone\_verifier.py} ($\Q$/$\Z$ stdlib), and the $n_{\mathrm{var}}$-variable integer dual-defect bounds together with $6$ SOS blocks per instance are verified inside the pure \texttt{Lean~4} kernel.}
+\label{tab:andw_records}
+\scriptsize
+\setlength{\tabcolsep}{3.8pt}
+\begin{tabular}{@{}lrrrrrlrrrr@{}}
+\toprule
+$(n,d,w)$ & LB & Prev.\ UB & Uncut $B_4$ & New UB & $\Delta$ & Source & Rational cert.\ ($\le$) & Vars & Blks & Time (s) \\
+\midrule
+$(31, 10, 7)^{\star}$ & $62$ & $109$ & $110$ & $\mathbf{102}$ & $-7$ & \texttt{Brouwer} & $102.2789$ & $192$ & $196$ & $0.94$ \\
+$(32, 10, 7)^{\star}$ & $64$ & $124$ & $141$ & $\mathbf{122}$ & $-2$ & \texttt{Rod} & $122.2435$ & $192$ & $196$ & $4.73$ \\
+$(33, 10, 7)^{\star}$ & $75$ & $146$ & $154$ & $\mathbf{136}$ & $-10$ & \texttt{J1(32,10,6)} & $136.4898$ & $192$ & $196$ & $4.31$ \\
+$(33, 10, 8)^{\star}$ & $165$ & $511$ & $510$ & $\mathbf{499}$ & $-12$ & \texttt{Brouwer} & $499.7762$ & $1{,}353$ & $428$ & $243.71$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+% END_AUTO_TABLE
+
+\section*{Statements and Declarations}
+
+\paragraph{Funding.}
+The author received no external funding for this work.
+
+\paragraph{Competing Interests.}
+The author declares no competing financial or non-financial interests.
+
+\paragraph{Code and Data Availability.}
+In accordance with \textit{Mathematical Programming Computation} reproducibility standards, the complete \texttt{KernelSDP} source code, domain modules, benchmark suites, compressed rational certificate archives (\texttt{.cert.json.xz}), standalone zero-floating-point Python standard-library verifier, and \texttt{Lean~4} (\texttt{v4.35.0}) formal proof package (\texttt{ExactSDPCert}) are publicly available under the MIT License at \url{https://github.com/ramuza0113-sketch/kernelsdp}.
+
+\paragraph{Acknowledgment and Disclosure.}
+In accordance with publication policies on the use of artificial intelligence, the author discloses that generative AI and large-language-model reasoning and coding systems (including Google DeepMind Antigravity) were used substantially throughout this research: in designing the software architecture and algebraic formulations, drafting and revising the manuscript text and \LaTeX{} source, implementing the Python/CUDA solver and certification modules, and authoring \texttt{Lean~4} tactic proofs. Precisely to eliminate any possibility of mathematical, software, or boundary-case errors arising from human or AI-assisted development, every general soundness theorem and emitted formal certificate in \texttt{exactsdp/lean4} was formally verified from first principles by the \texttt{Lean~4} kernel (compiling with zero \texttt{sorry} declarations, zero \texttt{native\_decide} evaluations, and standard axioms only), and every rational certificate reported in this paper was independently verified in exact rational and integer arithmetic by a zero-floating-point Python standard-library verifier. The author independently reviewed and verified all mathematical proofs, source code, and numerical benchmarks, and bears full responsibility for the contents of this work.
+
+\begin{thebibliography}{99}
+
+\bibitem{AVZ2000}
+E.~Agrell, A.~Vardy, and K.~Zeger,
+Upper bounds for constant-weight codes,
+\textit{IEEE Trans.\ Inform.\ Theory} \textbf{46} (2000), no.~7, 2373--2395.
+
+\bibitem{BachocVallentin2008}
+C.~Bachoc and F.~Vallentin,
+New upper bounds for kissing numbers from semidefinite programming,
+\textit{J.\ Amer.\ Math.\ Soc.} \textbf{21} (2008), no.~3, 909--924.
+
+\bibitem{BosDeMarchiVianello2010}
+L.~Bos, S.~De~Marchi, A.~Sommariva, and M.~Vianello,
+Computing multivariate Fekete and Leja points by numerical linear algebra,
+\textit{SIAM J.\ Numer.\ Anal.} \textbf{48} (2010), no.~5, 1984--1999.
+
+\bibitem{BrouwerAndw}
+A.~E.~Brouwer,
+Bounds for binary constant weight codes,
+\url{https://aeb.win.tue.nl/codes/Andw.html}, accessed December 5, 2026.
+
+\bibitem{Chang2026}
+J.~Chang,
+A new upper bound for $A(19,6,8)$,
+preprint, \texttt{arXiv:2611.00173} (2026).
+
+\bibitem{Delsarte1973}
+P.~Delsarte,
+An algebraic approach to the association schemes of coding theory,
+\textit{Philips Res.\ Repts.\ Suppl.}, No.~10 (1973).
+
+\bibitem{Dostert2021}
+M.~Dostert, D.~de~Laat, and P.~Moustrou,
+Exact semidefinite programming bounds for packing problems,
+\textit{SIAM J.\ Optim.} \textbf{31} (2021), no.~2, 1433--1458.
+
+\bibitem{Gijswijt2009}
+D.~C.~Gijswijt,
+Block diagonalization for algebras associated with block codes,
+preprint, \texttt{arXiv:0910.4515} (2009).
+
+\bibitem{GMS2012}
+D.~C.~Gijswijt, H.~D.~Mittelmann, and A.~Schrijver,
+Semidefinite code bounds based on quadruple distances,
+\textit{IEEE Trans.\ Inform.\ Theory} \textbf{58} (2012), no.~5, 2697--2705.
+
+\bibitem{GoulartChen2024}
+P.~J.~Goulart and Y.~Chen,
+Clarabel: An interior-point solver for conic programs with quadratic objectives,
+preprint, \texttt{arXiv:2405.12762} (2024).
+
+\bibitem{HidaLiBailey2001}
+Y.~Hida, X.~S.~Li, and D.~H.~Bailey,
+Algorithms for quad-double precision floating point arithmetic,
+in \textit{Proc.\ 15th IEEE Symposium on Computer Arithmetic (ARITH-15)}, 2001, pp.~155--162.
+
+\bibitem{Jansson2006}
+C.~Jansson,
+VSDP: A MATLAB software package for verified semidefinite programming,
+in \textit{Proc.\ International Symposium on Nonlinear Theory and its Applications (NOLTA 2006)}, Bologna, 2006, pp.~327--330.
+
+\bibitem{KKT2011}
+B.~G.~Kang, H.~K.~Kim, and P.~T.~Toan,
+Improved linear programming bounds on sizes of constant-weight codes,
+preprint, \texttt{arXiv:1108.5104} (2011).
+
+\bibitem{KT2013}
+H.~K.~Kim and P.~T.~Toan,
+Improved semidefinite programming bound on sizes of codes,
+\textit{IEEE Trans.\ Inform.\ Theory} \textbf{59} (2013), no.~11, 7337--7345.
+
+\bibitem{Lovasz1979}
+L.~Lov\'asz,
+On the Shannon capacity of a graph,
+\textit{IEEE Trans.\ Inform.\ Theory} \textbf{25} (1979), no.~1, 1--7.
+
+\bibitem{MartinDorelRoux2017}
+\'E.~Martin-Dorel and P.~Roux,
+A reflexive tactic for polynomial positivity using numerical solvers and floating-point computations,
+in \textit{Proc.\ 6th ACM SIGPLAN Conference on Certified Programs and Proofs (CPP 2017)}, ACM, 2017, pp.~90--99.
+
+\bibitem{MouraUllrich2021}
+L.~de~Moura and S.~Ullrich,
+The Lean 4 theorem prover and programming language,
+in \textit{Automated Deduction --- CADE 28}, Lecture Notes in Comput.\ Sci., vol.~12699, Springer, 2021, pp.~625--635.
+
+\bibitem{Polak2019}
+S.~C.~Polak,
+Semidefinite programming bounds for constant-weight codes,
+\textit{IEEE Trans.\ Inform.\ Theory} \textbf{65} (2019), no.~1, 28--38.
+
+\bibitem{RouxVoroninSankaranarayanan2018}
+P.~Roux, Y.-L.~Voronin, and S.~Sankaranarayanan,
+Validating numerical semidefinite programming solvers for polynomial invariants,
+\textit{Formal Methods in System Design} \textbf{53} (2018), no.~2, 286--312.
+
+\bibitem{Schrijver2005}
+A.~Schrijver,
+New code upper bounds from the Terwilliger algebra and semidefinite programming,
+\textit{IEEE Trans.\ Inform.\ Theory} \textbf{51} (2005), no.~8, 2859--2866.
+
+\bibitem{SHP2006}
+D.~H.~Smith, L.~A.~Hughes, and S.~Perkins,
+A new table of constant weight codes of length greater than 28,
+\textit{Electron.\ J.\ Combin.} \textbf{13} (2006), Art.~\#A2.
+
+\bibitem{Yamashita2012}
+M.~Yamashita, K.~Fujisawa, M.~Fukuda, K.~Kobayashi, K.~Nakata, and M.~Nakata,
+Latest developments in the SDPA family for solving large-scale SDPs,
+in \textit{Handbook on Semidefinite, Conic and Polynomial Optimization}, Springer, 2012, pp.~687--714.
+
+\end{thebibliography}
+
+\end{document}

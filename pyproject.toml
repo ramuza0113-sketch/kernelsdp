@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kernelsdp"
+version = "1.0.0"
+description = "KernelSDP: GPU Multi-Precision Semidefinite Programming Kernels, Zero-Float Rational LDL^T / SDD-SOS Certification, and Pure-Kernel Lean 4 Proof Generation"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [
+  {name = "Katsutoshi Hashimoto", email = "ramuza0113@gmail.com"}
+]
+keywords = [
+  "semidefinite-programming",
+  "exact-rational-certificates",
+  "lean4",
+  "formal-verification",
+  "double-double",
+  "quad-double",
+  "cuda",
+  "coding-theory",
+  "discrete-geometry"
+]
+dependencies = [
+  "numpy>=1.24",
+  "scipy>=1.10",
+  "clarabel>=0.7",
+]
+
+[project.optional-dependencies]
+cuda = ["cupy-cuda12x>=13.0"]
+mp = ["mpmath>=1.3"]
+
+[project.urls]
+Homepage = "https://github.com/ramuza0113-sketch/kernelsdp"
+Repository = "https://github.com/ramuza0113-sketch/kernelsdp"
+
+[project.scripts]
+kernelsdp = "exactsdp.cli:main"
+exactsdp = "exactsdp.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["kernelsdp*", "exactsdp*"]

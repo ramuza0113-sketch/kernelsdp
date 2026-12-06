@@ -1,0 +1,10 @@
+name = "exactsdp_cert"
+version = "1.0.0"
+defaultTargets = ["ExactSDPCert"]
+
+[leanOptions]
+pp.unicode.fun = true
+autoImplicit = false
+
+[[lean_lib]]
+name = "ExactSDPCert"

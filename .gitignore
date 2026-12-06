@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+lean4/.lake/
+benchmarks/out_phase1/binary_code_A_18_6.dat-s
+research_andw/*.html
+research_andw/*.bin
+research_andw/*.tar.gz
+research_andw/polak_1703/
+research_andw/polak_src/
+research_andw/chang_extracted/
