@@ -14,23 +14,23 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Zero-Floating-Point Python Stdlib Certificate Verification
+      - name: Zero-Floating-Point Python Stdlib Certificate Verification (No Third-Party Packages Installed)
         run: |
-          python -m exactsdp.standalone_verifier benchmarks/out_phase1/lovasz_c5_cert.json.xz
-          python -m exactsdp.standalone_verifier benchmarks/out_phase1/tammes_N16_d12_sdd.pkl.xz --target-upper 16
-          python -m exactsdp.standalone_verifier benchmarks/out_phase1/binary_code_A_18_6_cert.json.xz
+          python exactsdp/standalone_verifier.py benchmarks/out_phase1/lovasz_c5_cert.json.xz
+          python exactsdp/standalone_verifier.py benchmarks/out_phase1/tammes_N16_d12_sdd.pkl.xz --target-upper 16
+          python exactsdp/standalone_verifier.py benchmarks/out_phase1/binary_code_A_18_6_cert.json.xz
           for f in benchmarks/out_phase3_andw/certs/*.cert.json.xz; do
-            python -m exactsdp.standalone_verifier "$f"
+            python exactsdp/standalone_verifier.py "$f"
           done
 
   verify-lean4-kernel:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: leanprover/lean-action@v1
-        with:
-          project-path: lean4
-          auto-config: false
+      - name: Install elan and Lean 4 Toolchain
+        run: |
+          curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - name: Build ExactSDPCert and Audit All 92 Declarations (0 sorry, 0 native_decide)
         working-directory: lean4
         run: |

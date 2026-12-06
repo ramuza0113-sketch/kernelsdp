@@ -860,3 +860,15 @@ def verify_certificate_file(path: str | Path, target_upper: int | None = None) -
     else:
         cert = json.loads(raw.decode("utf-8"))
     return verify_certificate_dict(cert, target_upper=target_upper)
+
+
+if __name__ == "__main__":
+    import argparse
+
+    ap = argparse.ArgumentParser(description="Zero-float Python stdlib verifier for KernelSDP certificates")
+    ap.add_argument("cert_path", help="Path to .cert.json, .cert.json.xz, .pkl, or .pkl.xz")
+    ap.add_argument("--target-upper", type=int, default=None, help="Optional strict integer upper bound check")
+    ns = ap.parse_args()
+    res = verify_certificate_file(ns.cert_path, target_upper=ns.target_upper)
+    print(f"[VERIFIED ZERO-FLOAT STDLIB] {ns.cert_path} -> {res}")
+

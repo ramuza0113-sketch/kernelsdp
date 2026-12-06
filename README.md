@@ -54,7 +54,10 @@ kernelsdp verify lovasz_c5.cert.json.xz
 
 ---
 
-## License & Author
+## License, Archival DOIs & Author
 
-Released under the MIT License.  
-Author: Katsutoshi Hashimoto (Independent Researcher, Kyoto, Japan; ORCID: `0009-0009-8292-5085`).
+- **GitHub Repository**: https://github.com/ramuza0113-sketch/kernelsdp
+- **Zenodo Software Archive (`v1.0.0`)**: https://doi.org/10.5281/zenodo.24895158
+- **Zenodo Preprint**: https://doi.org/10.5281/zenodo.24895220
+- **License**: MIT License
+- **Author**: Katsutoshi Hashimoto (Independent Researcher, Kyoto, Japan; ORCID: `0009-0009-8292-5085`).
